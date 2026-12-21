@@ -22,7 +22,7 @@ use crate::emoji::{EmojiCache, bucket_for};
 use crate::flow::{FlowLine, flow_paragraph};
 use crate::font::Font;
 use crate::layout::{ChainFont, ShapedGlyph, ShapedRun, shape_spanned, shape_text};
-use crate::renderer::{EmojiPage, EmojiRenderer, TextAtlas, TextRenderer, Uniforms};
+use crate::renderer::{EmojiPage, EmojiRenderer, PipelineVariant, TextAtlas, TextRenderer, Uniforms};
 use crate::spans::{
     FontSpan, PaintCursor, PaintError, PaintHandle, PaintPool, PaintSpan, valid_font_spans,
 };
@@ -1100,6 +1100,60 @@ struct DrawRun {
     vertices: Range<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AntialiasMode {
+    LegacyCovSq,
+    Grayscale,
+    Supersampled2x2,
+    SubpixelRgb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextQuality {
+    pub mode: AntialiasMode,
+    pub dilate_px: f32,
+    pub snap_baseline: bool,
+    pub snap_x: bool,
+    pub stem_darken: f32,
+    pub sharpness: f32,
+    pub gamma_mode: u8,
+    pub kernel: u8,
+}
+
+impl Default for TextQuality {
+    fn default() -> Self {
+        Self {
+            mode: AntialiasMode::Grayscale,
+            dilate_px: 1.0,
+            snap_baseline: true,
+            snap_x: true,
+            stem_darken: 0.25,
+            sharpness: 1.0,
+            gamma_mode: 2,
+            kernel: 1,
+        }
+    }
+}
+
+impl TextQuality {
+    fn uniform_vec(self) -> [f32; 4] {
+        let gamma = if self.mode == AntialiasMode::LegacyCovSq {
+            1.0
+        } else {
+            self.gamma_mode as f32
+        };
+        [self.stem_darken.max(0.0), self.sharpness.max(1.0), gamma, self.kernel as f32]
+    }
+
+    fn pipeline_variant(self) -> PipelineVariant {
+        match self.mode {
+            AntialiasMode::LegacyCovSq => PipelineVariant::LegacyCovSq,
+            AntialiasMode::Grayscale | AntialiasMode::Supersampled2x2 => PipelineVariant::Premul,
+            AntialiasMode::SubpixelRgb => PipelineVariant::SubpixelRgb,
+        }
+    }
+}
+
 struct Gpu {
     device: wgpu::Device,
     format: wgpu::TextureFormat,
@@ -1111,8 +1165,8 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, matrix: [f32; 16]) -> Self {
-        let uniforms = Uniforms::new(device, matrix);
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, matrix: [f32; 16], quality: [f32; 4]) -> Self {
+        let uniforms = Uniforms::new(device, matrix, quality);
         let text_layout = TextRenderer::atlas_layout(device);
         let emoji_layout = EmojiRenderer::atlas_layout(device);
         let text_atlas = TextAtlas::empty(device, &text_layout);
@@ -1178,6 +1232,7 @@ pub struct TextService {
     emoji: EmojiCache,
     gpu: Option<Gpu>,
     transform: Option<[f32; 16]>,
+    quality: TextQuality,
     /// On-screen pixels per source-space unit; `None` = 1 (exact under
     /// `pixel_ortho`). Consulted only when picking an emoji raster bucket —
     /// see [`TextService::set_pixel_scale`].
@@ -1503,9 +1558,33 @@ impl TextService {
             assert_eq!(&gpu.device, device, "TextService belongs to a different device");
             gpu.set_target(format);
         } else {
-            self.gpu = Some(Gpu::new(device, format,
-                self.transform.unwrap_or(glam::Mat4::IDENTITY.to_cols_array())));
+            self.gpu = Some(Gpu::new(
+                device,
+                format,
+                self.transform.unwrap_or(glam::Mat4::IDENTITY.to_cols_array()),
+                self.quality.uniform_vec(),
+            ));
         }
+    }
+
+    pub fn set_quality(&mut self, quality: TextQuality) {
+        self.quality = quality;
+        let matrix = self.transform.unwrap_or(glam::Mat4::IDENTITY.to_cols_array());
+        if let Some(gpu) = &mut self.gpu {
+            let q = Self::effective_quality_vec(quality, gpu);
+            gpu.uniforms.set(&gpu.device, matrix, q);
+        }
+    }
+
+    pub fn subpixel_supported(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .and_then(|gpu| gpu.pipelines.get(&gpu.format))
+            .is_some_and(|(text, _)| text.has_subpixel())
+    }
+
+    fn effective_quality_vec(quality: TextQuality, _gpu: &Gpu) -> [f32; 4] {
+        quality.uniform_vec()
     }
 
     /// Set the column-major transform for subsequent draws. Works before GPU
@@ -1514,8 +1593,10 @@ impl TextService {
     /// Screen space uses [`Self::pixel_ortho`]; world/3D text uses an MVP.
     pub fn set_transform(&mut self, transform: [f32; 16]) {
         self.transform = Some(transform);
+        let quality = self.quality;
         if let Some(gpu) = &mut self.gpu {
-            gpu.uniforms.set(&gpu.device, transform);
+            let q = Self::effective_quality_vec(quality, gpu);
+            gpu.uniforms.set(&gpu.device, transform, q);
         }
     }
 
@@ -1631,7 +1712,7 @@ impl TextService {
                 let mut cursor = 0;
                 for request in &geom.emoji {
                     let start = text_verts.len() as u32;
-                    place_text(&mut text_verts, &geom.text[cursor..request.text_before], item.at, item.size);
+                    place_text(&mut text_verts, &geom.text[cursor..request.text_before], item.at, item.size, self.quality);
                     push_run(&mut runs, run_start, None, start..text_verts.len() as u32);
                     cursor = request.text_before;
                     let font = &self.fonts[request.font as usize];
@@ -1649,7 +1730,7 @@ impl TextService {
                     }
                 }
                 let start = text_verts.len() as u32;
-                place_text(&mut text_verts, &geom.text[cursor..], item.at, item.size);
+                place_text(&mut text_verts, &geom.text[cursor..], item.at, item.size, self.quality);
                 push_run(&mut runs, run_start, None, start..text_verts.len() as u32);
             }
             segments.push(Segment { clip: items[clip_run.start].clip, runs: (run_start, runs.len()) });
@@ -1683,8 +1764,15 @@ impl TextService {
                 emoji.draw(pass, &gpu.uniforms.binding, page, &batch.buffer,
                     batch.split..batch.total, run.vertices.clone());
             } else {
-                text.draw_vertices(pass, &gpu.uniforms.binding, &gpu.text_atlas, &batch.buffer,
-                    0..batch.split, run.vertices.clone());
+                text.draw_vertices(
+                    pass,
+                    self.quality.pipeline_variant(),
+                    &gpu.uniforms.binding,
+                    &gpu.text_atlas,
+                    &batch.buffer,
+                    0..batch.split,
+                    run.vertices.clone(),
+                );
             }
         }
     }
@@ -2322,12 +2410,57 @@ fn push_run(runs: &mut Vec<DrawRun>, segment_start: usize, page: Option<Arc<Emoj
 }
 
 /// Copy cached em-space vertices, applying the caller's source-space placement.
-fn place_text(out: &mut Vec<TextVertex>, vertices: &[TextVertex], at: Vec2, size: f32) {
+fn place_text(out: &mut Vec<TextVertex>, vertices: &[TextVertex], at: Vec2, size: f32, quality: TextQuality) {
     let base = out.len();
     out.extend_from_slice(vertices);
-    for v in &mut out[base..] {
-        v.pos[0] = v.pos[0] * size + at.x;
-        v.pos[1] = v.pos[1] * size + at.y;
+    let pad_px = quality.dilate_px.max(0.0);
+    let pad_em = if size > 1e-4 { pad_px / size } else { 0.0 };
+    for quad in out[base..].chunks_exact_mut(6) {
+        let dx = if quality.snap_x {
+            let pen_x_px = (quad[0].pos[0] - quad[0].loc_em[0]) * size + at.x;
+            pen_x_px.round() - pen_x_px
+        } else {
+            0.0
+        };
+        let dy = if quality.snap_baseline {
+            let baseline_px = (quad[0].pos[1] + quad[0].loc_em[1]) * size + at.y;
+            baseline_px.round() - baseline_px
+        } else {
+            0.0
+        };
+        for (i, v) in quad.iter_mut().enumerate() {
+            v.pos[0] = v.pos[0] * size + at.x + dx;
+            v.pos[1] = v.pos[1] * size + at.y + dy;
+            if pad_px > 0.0 {
+                match i {
+                    0 | 3 => {
+                        v.pos[0] -= pad_px;
+                        v.pos[1] += pad_px;
+                        v.loc_em[0] -= pad_em;
+                        v.loc_em[1] -= pad_em;
+                    }
+                    1 => {
+                        v.pos[0] += pad_px;
+                        v.pos[1] += pad_px;
+                        v.loc_em[0] += pad_em;
+                        v.loc_em[1] -= pad_em;
+                    }
+                    2 | 4 => {
+                        v.pos[0] += pad_px;
+                        v.pos[1] -= pad_px;
+                        v.loc_em[0] += pad_em;
+                        v.loc_em[1] += pad_em;
+                    }
+                    5 => {
+                        v.pos[0] -= pad_px;
+                        v.pos[1] -= pad_px;
+                        v.loc_em[0] -= pad_em;
+                        v.loc_em[1] += pad_em;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 

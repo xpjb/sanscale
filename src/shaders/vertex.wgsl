@@ -3,6 +3,7 @@
 
 struct Params {
     matrix: mat4x4f,
+    quality: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;

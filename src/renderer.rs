@@ -12,16 +12,16 @@ use crate::vertex::{EmojiVertex, TextVertex};
 pub(crate) struct Uniforms {
     pub layout: wgpu::BindGroupLayout,
     pub binding: wgpu::BindGroup,
-    bits: [u32; 16],
+    bits: [u32; 20],
 }
 
 impl Uniforms {
-    pub fn new(device: &wgpu::Device, matrix: [f32; 16]) -> Self {
+    pub fn new(device: &wgpu::Device, matrix: [f32; 16], quality: [f32; 4]) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("text transform layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -30,24 +30,34 @@ impl Uniforms {
                 count: None,
             }],
         });
-        let binding = Self::binding(device, &layout, &matrix);
-        Self { layout, binding, bits: matrix.map(f32::to_bits) }
+        let data = Self::pack(matrix, quality);
+        let binding = Self::binding(device, &layout, &data);
+        Self { layout, binding, bits: data.map(f32::to_bits) }
     }
 
-    pub fn set(&mut self, device: &wgpu::Device, matrix: [f32; 16]) {
-        if self.bits != matrix.map(f32::to_bits) {
-            self.binding = Self::binding(device, &self.layout, &matrix);
-            self.bits = matrix.map(f32::to_bits);
+    pub fn set(&mut self, device: &wgpu::Device, matrix: [f32; 16], quality: [f32; 4]) {
+        let data = Self::pack(matrix, quality);
+        let next = data.map(f32::to_bits);
+        if self.bits != next {
+            self.binding = Self::binding(device, &self.layout, &data);
+            self.bits = next;
         }
     }
 
-    fn binding(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, matrix: &[f32; 16]) -> wgpu::BindGroup {
+    fn pack(matrix: [f32; 16], quality: [f32; 4]) -> [f32; 20] {
+        let mut out = [0.0; 20];
+        out[..16].copy_from_slice(&matrix);
+        out[16..].copy_from_slice(&quality);
+        out
+    }
+
+    fn binding(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, data: &[f32; 20]) -> wgpu::BindGroup {
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("immutable text transform"),
-            contents: bytemuck::cast_slice(matrix),
+            contents: bytemuck::cast_slice(data),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        crate::work::count!(uniform_upload_bytes, std::mem::size_of_val(matrix));
+        crate::work::count!(uniform_upload_bytes, std::mem::size_of_val(data));
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("text transform"), layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
@@ -275,9 +285,18 @@ fn write_texture_range<T: Pod>(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PipelineVariant {
+    LegacyCovSq,
+    Premul,
+    SubpixelRgb,
+}
+
 /// Renders prepared vertex buffers against an atlas.
 pub struct TextRenderer {
-    pipeline: wgpu::RenderPipeline,
+    premul: wgpu::RenderPipeline,
+    legacy: wgpu::RenderPipeline,
+    subpixel: Option<wgpu::RenderPipeline>,
 }
 
 impl TextRenderer {
@@ -355,49 +374,87 @@ impl TextRenderer {
                 format: wgpu::VertexFormat::Float32x4,
             },
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("text pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &vert,
-                entry_point: Some("main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<TextVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &frag,
-                entry_point: Some("main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipeline = |label, module: &wgpu::ShaderModule, blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &vert,
+                    entry_point: Some("main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<TextVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some("main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
-        Self { pipeline }
+        let premul = make_pipeline(
+            "text pipeline (premul)",
+            &frag,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let legacy = make_pipeline(
+            "text pipeline (legacy)",
+            &frag,
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let subpixel = if device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+            let frag_sub = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("text subpixel fragment shader"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/pixel_subpixel.wgsl").into()),
+            });
+            Some(make_pipeline(
+                "text pipeline (subpixel)",
+                &frag_sub,
+                wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrc1Alpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                },
+            ))
+        } else {
+            None
+        };
+
+        Self { premul, legacy, subpixel }
     }
 
-    /// Record a text draw. Nothing here needs to outlive the call: wgpu
-    /// ref-counts resources bound into a pass, so a vertex buffer built for this
-    /// draw alone can be dropped immediately. (The old signature tied every
-    /// argument to the pass lifetime — a holdover from when wgpu borrowed them.)
+    pub(crate) fn has_subpixel(&self) -> bool {
+        self.subpixel.is_some()
+    }
+
     pub(crate) fn draw_vertices(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
+        variant: PipelineVariant,
         uniforms: &wgpu::BindGroup,
         atlas: &TextAtlas,
         vertex_buffer: &wgpu::Buffer,
@@ -407,7 +464,12 @@ impl TextRenderer {
         if vertices.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        let pipeline = match variant {
+            PipelineVariant::LegacyCovSq => &self.legacy,
+            PipelineVariant::Premul => &self.premul,
+            PipelineVariant::SubpixelRgb => self.subpixel.as_ref().unwrap_or(&self.premul),
+        };
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, uniforms, &[]);
         pass.set_bind_group(1, &atlas.bind_group, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(range.clone()));
