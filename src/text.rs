@@ -474,6 +474,25 @@ impl Layout {
         })
     }
 
+    /// Like [`Self::hit_test`], but returns `None` when `at_em` lies further
+    /// than `(max_dx_em, max_dy_em)` outside the nearest line's bounds.
+    pub fn hit_test_strict(&self, at_em: Vec2, max_dx_em: f32, max_dy_em: f32) -> Option<Caret> {
+        let line_index = self.line_index_for_y(at_em.y)?;
+        let line = self.lines.get(line_index)?;
+        if at_em.y < line.metrics.top_em - max_dy_em
+            || at_em.y > line.metrics.top_em + line.metrics.height_em + max_dy_em
+            || at_em.x < line.align_em - max_dx_em
+            || at_em.x > line.align_em + line.metrics.width_em + max_dx_em
+        {
+            return None;
+        }
+        let byte_index = self.caret_byte_on_line(line_index, at_em.x)?;
+        Some(Caret {
+            byte_index,
+            line_index,
+        })
+    }
+
     /// The line a byte offset falls on. A byte at a soft break belongs to the
     /// line that *starts* with it, which is what word-wrap caret affinity needs.
     fn line_for_byte(&self, byte_index: usize) -> Option<usize> {

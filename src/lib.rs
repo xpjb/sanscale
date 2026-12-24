@@ -144,6 +144,9 @@ mod work;
 #[cfg(feature = "perf-counters")]
 pub mod profiling;
 
+#[cfg(feature = "edit")]
+pub mod edit;
+
 pub use font::read_font_file;
 
 pub use text::{

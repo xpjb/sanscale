@@ -17,6 +17,8 @@ path = "src/lib.rs"
 [features]
 # Investigation only: compile-out work probes. Benchmark timing uses the default build.
 perf-counters = []
+# Headless text editing, selection handles, touch/mouse gestures, and IME bridge.
+edit = []
 
 [[bench]]
 name = "pathological"
