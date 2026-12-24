@@ -293,7 +293,7 @@ pub enum GestureEvent {
     LongPress(Vec2),
     HandleDrag { handle: Handle, pos: Vec2 },
     Scroll(Vec2),
-    Release { was_scroll: bool },
+    Release { was_scroll: bool, show_menu: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -480,10 +480,20 @@ impl TextGesture {
                 pos,
                 clicks: self.record_tap(pos, now_ms, scale),
             },
-            GestureMode::TouchScroll { .. } => GestureEvent::Release { was_scroll: true },
-            GestureMode::MouseSelect
-            | GestureMode::TouchSelect { .. }
-            | GestureMode::HandleDrag { .. } => GestureEvent::Release { was_scroll: false },
+            GestureMode::TouchScroll { .. } => GestureEvent::Release {
+                was_scroll: true,
+                show_menu: false,
+            },
+            GestureMode::MouseSelect => GestureEvent::Release {
+                was_scroll: false,
+                show_menu: false,
+            },
+            GestureMode::TouchSelect { .. } | GestureMode::HandleDrag { .. } => {
+                GestureEvent::Release {
+                    was_scroll: false,
+                    show_menu: true,
+                }
+            }
         }
     }
 }
@@ -2371,14 +2381,20 @@ mod tests {
         assert_eq!(g.next_deadline_ms(), Some(1450));
         assert_eq!(g.tick(1449), GestureEvent::None);
         assert_eq!(g.tick(1450), GestureEvent::LongPress(Vec2::new(20.0, 20.0)));
-        assert_eq!(g.up(Vec2::new(20.0, 20.0), 1500, 1.0), GestureEvent::Release { was_scroll: false });
+        assert_eq!(
+            g.up(Vec2::new(20.0, 20.0), 1500, 1.0),
+            GestureEvent::Release { was_scroll: false, show_menu: true }
+        );
 
         g.down(Vec2::new(20.0, 20.0), 2000, 1.0, true, None);
         assert_eq!(
             g.move_to(Vec2::new(20.0, 40.0), 2020, 1.0),
             GestureEvent::Scroll(Vec2::new(0.0, -20.0))
         );
-        assert_eq!(g.up(Vec2::new(20.0, 40.0), 2050, 1.0), GestureEvent::Release { was_scroll: true });
+        assert_eq!(
+            g.up(Vec2::new(20.0, 40.0), 2050, 1.0),
+            GestureEvent::Release { was_scroll: true, show_menu: false }
+        );
 
         let vis = handles(
             Rect::new(10.0, 10.0, 2.0, 20.0),
@@ -2398,6 +2414,18 @@ mod tests {
             }
             other => panic!("expected HandleDrag, got {other:?}"),
         }
+        assert_eq!(
+            g.up(Vec2::new(end_center.x + 10.0, end_center.y), 3020, 1.0),
+            GestureEvent::Release { was_scroll: false, show_menu: true }
+        );
+        assert_eq!(
+            g.down(Vec2::new(5.0, 5.0), 4000, 1.0, false, None),
+            GestureEvent::Tap { pos: Vec2::new(5.0, 5.0), clicks: 1 }
+        );
+        assert_eq!(
+            g.up(Vec2::new(15.0, 5.0), 4050, 1.0),
+            GestureEvent::Release { was_scroll: false, show_menu: false }
+        );
     }
 
     #[test]
