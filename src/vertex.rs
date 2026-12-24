@@ -101,8 +101,9 @@ pub(crate) fn push_emoji_quad(
     uv_min: [f32; 2],
     uv_max: [f32; 2],
 ) {
-    let (x0, x1) = (pen_x, pen_x + size);
-    let (y0, y1) = (pen_y - size, pen_y); // top (em y=1) .. baseline (em y=0)
+    let draw = size * 1.20;
+    let (x0, x1) = (pen_x, pen_x + draw);
+    let (y0, y1) = (pen_y - size * 1.02, pen_y + size * 0.18);
     let v = |x, y, u, w| EmojiVertex {
         pos: [x, y],
         uv: [u, w],
