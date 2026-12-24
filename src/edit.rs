@@ -142,6 +142,98 @@ impl<S: TextStore + ?Sized> WordBoundaries for StoreWords<'_, S> {
     }
 }
 
+/// Word or URL byte range around `byte` for double-click and touch long-press selection.
+///
+/// Keeps URLs (including `=`, `-`, `/`, `#`, `?`, `&`) and email addresses intact as a
+/// single selection unit; falls back to Unicode UAX #29 word boundaries for regular text.
+pub fn select_word_range(text: &str, byte: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let byte = floor_char_boundary(text, byte.min(text.len()));
+    let probe = if byte < text.len() {
+        byte
+    } else {
+        text.grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(at, _)| at)
+    };
+    if text[probe..].chars().next().is_some_and(|c| !c.is_whitespace()) {
+        let mut start = text[..probe]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(at, c)| at + c.len_utf8());
+        let mut end = text[probe..]
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(text.len(), |(at, _)| probe + at);
+        while start < end {
+            let Some(ch) = text[start..end].chars().next() else {
+                break;
+            };
+            if matches!(ch, '(' | '<' | '[' | '{' | '"' | '\'') {
+                start += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while end > start {
+            let Some(ch) = text[start..end].chars().next_back() else {
+                break;
+            };
+            let strip = match ch {
+                '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '>' | '}' => true,
+                ')' => {
+                    let s = &text[start..end];
+                    s.bytes().filter(|&b| b == b')').count()
+                        > s.bytes().filter(|&b| b == b'(').count()
+                }
+                ']' => {
+                    let s = &text[start..end];
+                    s.bytes().filter(|&b| b == b']').count()
+                        > s.bytes().filter(|&b| b == b'[').count()
+                }
+                _ => false,
+            };
+            if strip {
+                end -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let span = &text[start..end];
+        let in_span = start < end && start <= probe && probe < end;
+        let is_url = span.find("://").is_some_and(|sep| {
+            let scheme = &span[..sep];
+            let rest = &span[sep + 3..];
+            !rest.is_empty()
+                && scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        }) || (span.len() > 5
+            && span[..4].eq_ignore_ascii_case("www.")
+            && span[4..].contains('.'));
+        let is_email = !is_url
+            && span.find('@').is_some_and(|at| {
+                let local = &span[..at];
+                let host = &span[at + 1..];
+                !local.is_empty()
+                    && !host.is_empty()
+                    && !host.contains(['@', '/'])
+                    && host.find('.').is_some_and(|d| d > 0 && d + 1 < host.len())
+            });
+        if in_span && (is_url || is_email) {
+            return start..end;
+        }
+    }
+    text.split_word_bound_indices()
+        .find(|(at, word)| *at <= byte && byte < at + word.len())
+        .or_else(|| text.split_word_bound_indices().next_back())
+        .map_or(byte..byte, |(at, word)| at..at + word.len())
+}
+
 /// Minimal byte range diff `(old_range, new_range)` between two UTF-8 strings.
 pub fn minimal_diff(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
     let mut prefix = 0;
@@ -1458,17 +1550,7 @@ impl Field {
 
     pub fn select_word_at_caret(&mut self) {
         let byte = self.state.caret.byte_index;
-        let range = self
-            .text
-            .unicode_word_indices()
-            .find(|(at, word)| *at <= byte && byte < at + word.len())
-            .or_else(|| {
-                self.text
-                    .grapheme_indices(true)
-                    .find(|(at, g)| *at <= byte && byte < at + g.len())
-            })
-            .map(|(at, word)| at..at + word.len())
-            .unwrap_or(byte..byte);
+        let range = select_word_range(&self.text, byte);
         self.mouse_selection = None;
         self.state.composing = None;
         self.state.anchor = (range.start != range.end).then_some(range.start);
@@ -1943,11 +2025,7 @@ impl Field {
                 let word = if secret {
                     0..layout.len_bytes()
                 } else {
-                    self.text
-                        .split_word_bound_indices()
-                        .find(|(at, w)| *at <= byte && byte < at + w.len())
-                        .or_else(|| self.text.split_word_bound_indices().next_back())
-                        .map_or(byte..byte, |(at, w)| at..at + w.len())
+                    select_word_range(&self.text, byte)
                 };
                 layout.select_word_at(byte, &SelectedWord(word))
             }
@@ -2457,5 +2535,25 @@ mod tests {
         assert!(layout.hit_test_strict(Vec2::new(2.0, 0.5), 0.5, 0.25).is_some());
         assert!(layout.hit_test_strict(Vec2::new(12.0, 0.5), 0.5, 0.25).is_none());
         assert!(layout.hit_test_strict(Vec2::new(2.0, 5.0), 0.5, 0.25).is_none());
+    }
+
+    #[test]
+    fn select_word_range_keeps_urls_intact_across_punctuation() {
+        let s = "see (https://pburke.dev/vibecord/#invite=abc-def_123?a=1&b=2).";
+        let eq = s.find('=').unwrap();
+        let dash = s.find('-').unwrap();
+        let expected = "https://pburke.dev/vibecord/#invite=abc-def_123?a=1&b=2";
+        assert_eq!(&s[select_word_range(s, eq)], expected);
+        assert_eq!(&s[select_word_range(s, dash)], expected);
+
+        let wiki = "link https://en.wikipedia.org/wiki/Rust_(lang), ok";
+        let mid = wiki.find("Rust").unwrap();
+        assert_eq!(
+            &wiki[select_word_range(wiki, mid)],
+            "https://en.wikipedia.org/wiki/Rust_(lang)"
+        );
+
+        let prose = "hello world";
+        assert_eq!(&prose[select_word_range(prose, 1)], "hello");
     }
 }
