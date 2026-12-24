@@ -1,11 +1,13 @@
-//! Headless text editing, selection handles, pointer/touch gestures, and IME
-//! synchronization built directly on [`crate::Layout`].
+//! Headless text editing, selection handles, pointer/touch gestures, IME
+//! synchronization, and a `TextService`-backed `Field` built on [`crate::Layout`].
 //!
-//! This module owns no GPU state, no windowing, no focus routing, and no
-//! document storage: applications keep their own paint-walk, focus enum, and
-//! backing store (`String`, `ropey::Rope`, or CRDT document).
+//! Owns no GPU passes, no themes, no windowing, no focus routing, and no
+//! document storage (`TextStore` wraps `String`, `ropey::Rope`, or CRDT docs).
 
-use crate::{Caret, Layout, Motion, Rect, Vec2, WordBoundaries};
+use crate::{
+    Align, Caret, FontChainHandle, Layout, Motion, Rect, ShapedHandle, Style, TextService, Vec2,
+    WordBoundaries,
+};
 use std::borrow::Cow;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -65,7 +67,7 @@ pub trait TextStore {
     }
 }
 
-fn floor_char_boundary(s: &str, byte: usize) -> usize {
+pub fn floor_char_boundary(s: &str, byte: usize) -> usize {
     let mut b = byte.min(s.len());
     while b > 0 && !s.is_char_boundary(b) {
         b -= 1;
@@ -98,10 +100,7 @@ pub struct StoreWords<'a, S: TextStore + ?Sized>(pub &'a S);
 fn word_kind(grapheme: &str) -> u8 {
     if grapheme.chars().all(char::is_whitespace) {
         0
-    } else if grapheme
-        .chars()
-        .any(|c| c.is_alphanumeric() || c == '_')
-    {
+    } else if grapheme.chars().any(|c| c.is_alphanumeric() || c == '_') {
         1
     } else {
         2
@@ -111,11 +110,9 @@ fn word_kind(grapheme: &str) -> u8 {
 impl<S: TextStore + ?Sized> WordBoundaries for StoreWords<'_, S> {
     fn prev_word(&self, byte: usize) -> Option<usize> {
         let byte = byte.min(self.0.len_bytes());
-        let window = self.0.surrounding_range(byte);
-        let start = window.start.min(byte);
+        let start = self.0.surrounding_range(byte).start.min(byte);
         let text = self.0.slice(start..byte);
-        let mut result = byte;
-        let mut kind = 0;
+        let (mut result, mut kind) = (byte, 0);
         for (at, grapheme) in text.grapheme_indices(true).rev() {
             let next = word_kind(grapheme);
             if kind != 0 && next != kind {
@@ -130,11 +127,9 @@ impl<S: TextStore + ?Sized> WordBoundaries for StoreWords<'_, S> {
     fn next_word(&self, byte: usize) -> Option<usize> {
         let len = self.0.len_bytes();
         let byte = byte.min(len);
-        let window = self.0.surrounding_range(byte);
-        let end = window.end.clamp(byte, len);
+        let end = self.0.surrounding_range(byte).end.clamp(byte, len);
         let text = self.0.slice(byte..end);
-        let mut result = byte;
-        let mut kind = 0;
+        let (mut result, mut kind) = (byte, 0);
         for (at, grapheme) in text.grapheme_indices(true) {
             let next = word_kind(grapheme);
             if kind != 0 && next != kind {
@@ -145,6 +140,32 @@ impl<S: TextStore + ?Sized> WordBoundaries for StoreWords<'_, S> {
         }
         Some(result)
     }
+}
+
+/// Minimal byte range diff `(old_range, new_range)` between two UTF-8 strings.
+pub fn minimal_diff(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
+    let mut prefix = 0;
+    for (a, b) in old.chars().zip(new.chars()) {
+        if a != b {
+            break;
+        }
+        prefix += a.len_utf8();
+    }
+    let (mut old_end, mut new_end) = (old.len(), new.len());
+    while old_end > prefix && new_end > prefix {
+        let Some(a) = old[..old_end].chars().next_back() else {
+            break;
+        };
+        let Some(b) = new[..new_end].chars().next_back() else {
+            break;
+        };
+        if a != b {
+            break;
+        }
+        old_end -= a.len_utf8();
+        new_end -= b.len_utf8();
+    }
+    (prefix..old_end, prefix..new_end)
 }
 
 // ---------------------------------------------------------------------------
@@ -166,9 +187,6 @@ pub struct HandleVisual {
     pub radius: f32,
 }
 
-/// Computes visual geometry for start and end selection teardrops in pixel
-/// space from the two caret rectangles. Handles whose carets fall outside
-/// `clip` are omitted (`None`).
 pub fn handles(
     start_caret_px: Rect,
     end_caret_px: Rect,
@@ -177,8 +195,7 @@ pub fn handles(
     stem_width: f32,
 ) -> [Option<HandleVisual>; 2] {
     let build = |handle: Handle, caret: Rect| -> Option<HandleVisual> {
-        let clip_right = clip.x + clip.width;
-        let clip_bottom = clip.y + clip.height;
+        let (clip_right, clip_bottom) = (clip.x + clip.width, clip.y + clip.height);
         let caret_bottom = caret.y + caret.height;
         if caret.x < clip.x - stem_width
             || caret.x > clip_right + stem_width
@@ -215,9 +232,6 @@ pub fn handles(
     ]
 }
 
-/// Hit-tests `point` against the selection handles returned by [`handles`].
-/// Returns the hit [`Handle`] and the finger-to-caret-center offset so
-/// dragging does not jump when grabbed below the baseline.
 pub fn grab_handle(
     point: Vec2,
     visuals: &[Option<HandleVisual>; 2],
@@ -226,8 +240,7 @@ pub fn grab_handle(
     let mut best: Option<(f32, Handle, Vec2)> = None;
     let max_d2 = hit_radius * hit_radius;
     for visual in visuals.iter().flatten() {
-        let dx = point.x - visual.center.x;
-        let dy = point.y - visual.center.y;
+        let (dx, dy) = (point.x - visual.center.x, point.y - visual.center.y);
         let d2 = dx * dx + dy * dy;
         let on_stem = point.x >= visual.stem.x - hit_radius * 0.5
             && point.x <= visual.stem.x + visual.stem.width + hit_radius * 0.5
@@ -287,27 +300,12 @@ pub enum GestureEvent {
 enum GestureMode {
     Idle,
     MouseSelect,
-    TouchPending {
-        start: Vec2,
-        last: Vec2,
-        started_ms: u64,
-    },
-    TouchScroll {
-        last: Vec2,
-    },
-    TouchSelect {
-        offset: Vec2,
-    },
-    HandleDrag {
-        handle: Handle,
-        offset: Vec2,
-    },
+    TouchPending { start: Vec2, last: Vec2, started_ms: u64 },
+    TouchScroll { last: Vec2 },
+    TouchSelect { offset: Vec2 },
+    HandleDrag { handle: Handle, offset: Vec2 },
 }
 
-/// Window-level pointer and touch gesture disambiguator.
-///
-/// Uses caller-supplied `now_ms: u64` instead of `std::time::Instant` so it
-/// runs identically on desktop, Android, wasm32, and deterministic unit tests.
 #[derive(Clone, Debug)]
 pub struct TextGesture {
     pub config: GestureConfig,
@@ -345,7 +343,9 @@ impl TextGesture {
     pub fn is_selecting(&self) -> bool {
         matches!(
             self.mode,
-            GestureMode::MouseSelect | GestureMode::TouchSelect { .. } | GestureMode::HandleDrag { .. }
+            GestureMode::MouseSelect
+                | GestureMode::TouchSelect { .. }
+                | GestureMode::HandleDrag { .. }
         )
     }
 
@@ -356,8 +356,6 @@ impl TextGesture {
         }
     }
 
-    /// Next timestamp (in `now_ms` units) when [`Self::tick`] can transition
-    /// a held touch into [`GestureEvent::LongPress`].
     pub fn next_deadline_ms(&self) -> Option<u64> {
         match self.mode {
             GestureMode::TouchPending { started_ms, .. } => {
@@ -386,8 +384,7 @@ impl TextGesture {
     fn record_tap(&mut self, pos: Vec2, now_ms: u64, scale: f32) -> u8 {
         let max_dist = self.config.multi_tap_dist * scale.max(0.5);
         let chained = self.last_tap_pos.is_some_and(|prev| {
-            let dx = pos.x - prev.x;
-            let dy = pos.y - prev.y;
+            let (dx, dy) = (pos.x - prev.x, pos.y - prev.y);
             now_ms.saturating_sub(self.last_tap_ms) <= self.config.double_tap_ms
                 && dx * dx + dy * dy <= max_dist * max_dist
         });
@@ -436,28 +433,17 @@ impl TextGesture {
                 pos: Vec2::new(pos.x - offset.x, pos.y - offset.y),
             },
             GestureMode::MouseSelect => GestureEvent::DragTo(pos),
-            GestureMode::TouchPending {
-                start,
-                last,
-                started_ms,
-            } => {
+            GestureMode::TouchPending { start, last, started_ms } => {
                 let slop = self.config.touch_slop * scale.max(0.5);
-                let dx = pos.x - start.x;
-                let dy = pos.y - start.y;
+                let (dx, dy) = (pos.x - start.x, pos.y - start.y);
                 if dx * dx + dy * dy >= slop * slop {
                     self.mode = GestureMode::TouchScroll { last: pos };
                     GestureEvent::Scroll(Vec2::new(last.x - pos.x, last.y - pos.y))
                 } else if now_ms.saturating_sub(started_ms) >= self.config.hold_ms {
-                    self.mode = GestureMode::TouchSelect {
-                        offset: Vec2::new(0.0, 0.0),
-                    };
+                    self.mode = GestureMode::TouchSelect { offset: Vec2::new(0.0, 0.0) };
                     GestureEvent::LongPress(pos)
                 } else {
-                    self.mode = GestureMode::TouchPending {
-                        start,
-                        last: pos,
-                        started_ms,
-                    };
+                    self.mode = GestureMode::TouchPending { start, last: pos, started_ms };
                     GestureEvent::None
                 }
             }
@@ -477,14 +463,10 @@ impl TextGesture {
     }
 
     pub fn tick(&mut self, now_ms: u64) -> GestureEvent {
-        if let GestureMode::TouchPending {
-            start, started_ms, ..
-        } = self.mode
+        if let GestureMode::TouchPending { start, started_ms, .. } = self.mode
             && now_ms.saturating_sub(started_ms) >= self.config.hold_ms
         {
-            self.mode = GestureMode::TouchSelect {
-                offset: Vec2::new(0.0, 0.0),
-            };
+            self.mode = GestureMode::TouchSelect { offset: Vec2::new(0.0, 0.0) };
             return GestureEvent::LongPress(start);
         }
         GestureEvent::None
@@ -494,10 +476,10 @@ impl TextGesture {
         let prev = std::mem::replace(&mut self.mode, GestureMode::Idle);
         match prev {
             GestureMode::Idle => GestureEvent::None,
-            GestureMode::TouchPending { .. } => {
-                let clicks = self.record_tap(pos, now_ms, scale);
-                GestureEvent::Tap { pos, clicks }
-            }
+            GestureMode::TouchPending { .. } => GestureEvent::Tap {
+                pos,
+                clicks: self.record_tap(pos, now_ms, scale),
+            },
             GestureMode::TouchScroll { .. } => GestureEvent::Release { was_scroll: true },
             GestureMode::MouseSelect
             | GestureMode::TouchSelect { .. }
@@ -507,7 +489,7 @@ impl TextGesture {
 }
 
 // ---------------------------------------------------------------------------
-// EditState (caret, selection, IME)
+// EditState (caret, selection, IME, scroll helpers)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,10 +519,7 @@ impl Default for EditState {
 impl EditState {
     pub fn new() -> Self {
         Self {
-            caret: Caret {
-                byte_index: 0,
-                line_index: 0,
-            },
+            caret: Caret { byte_index: 0, line_index: 0 },
             anchor: None,
             goal: None,
             composing: None,
@@ -548,9 +527,6 @@ impl EditState {
         }
     }
 
-    /// Monotonic counter incremented only on programmatic / non-IME changes.
-    /// Platform IME bridges push state to Android `InputConnection` or Web
-    /// `<textarea>` / `EditContext` only when this revision changes.
     pub fn ime_rev(&self) -> u64 {
         self.ime_rev
     }
@@ -561,8 +537,10 @@ impl EditState {
 
     pub fn selection(&self) -> Option<Range<usize>> {
         let anchor = self.anchor?;
-        let start = anchor.min(self.caret.byte_index);
-        let end = anchor.max(self.caret.byte_index);
+        let (start, end) = (
+            anchor.min(self.caret.byte_index),
+            anchor.max(self.caret.byte_index),
+        );
         (start != end).then_some(start..end)
     }
 
@@ -645,12 +623,7 @@ impl EditState {
         self.bump_ime_rev();
     }
 
-    pub fn select_word<S: TextStore + ?Sized>(
-        &mut self,
-        store: &S,
-        layout: &Layout,
-        byte: usize,
-    ) {
+    pub fn select_word<S: TextStore + ?Sized>(&mut self, store: &S, layout: &Layout, byte: usize) {
         let range = layout.select_word_at(byte, &StoreWords(store));
         self.anchor = (range.start != range.end).then_some(range.start);
         self.caret = layout.caret_at(range.end);
@@ -673,24 +646,14 @@ impl EditState {
         self.anchor = (len > 0).then_some(0);
         self.caret = match layout {
             Some(l) => l.caret_at(len),
-            None => Caret {
-                byte_index: len,
-                line_index: 0,
-            },
+            None => Caret { byte_index: len, line_index: 0 },
         };
         self.goal = None;
         self.composing = None;
         self.bump_ime_rev();
     }
 
-    /// Applies a selection handle drag and returns the (possibly swapped) active
-    /// handle so the caller can update [`TextGesture::update_handle`].
-    pub fn apply_handle_drag(
-        &mut self,
-        layout: &Layout,
-        handle: Handle,
-        at_em: Vec2,
-    ) -> Handle {
+    pub fn apply_handle_drag(&mut self, layout: &Layout, handle: Handle, at_em: Vec2) -> Handle {
         let Some(target) = layout.hit_test(at_em) else {
             return handle;
         };
@@ -720,6 +683,62 @@ impl EditState {
         self.composing = None;
         self.bump_ime_rev();
         next_handle
+    }
+
+    pub fn handles_in_view(
+        &self,
+        layout: &Layout,
+        font_px: f32,
+        origin: Vec2,
+        clip: Rect,
+        radius: f32,
+        stem_width: f32,
+    ) -> [Option<HandleVisual>; 2] {
+        let Some(range) = self.selection() else {
+            return [None, None];
+        };
+        let caret_px = |byte: usize| {
+            let c = layout.caret_rect(layout.caret_at(byte));
+            Rect::new(
+                origin.x + c.x_em * font_px,
+                origin.y + c.y_em * font_px,
+                stem_width,
+                c.height_em.max(1.0) * font_px,
+            )
+        };
+        handles(caret_px(range.start), caret_px(range.end), clip, radius, stem_width)
+    }
+
+    pub fn scroll_caret_into_view(
+        &self,
+        layout: &Layout,
+        font_px: f32,
+        scroll_y: &mut f32,
+        view_height: f32,
+        margin: f32,
+    ) {
+        let caret = layout.clamp_caret(self.caret);
+        let rect = layout.caret_rect(caret);
+        let top = rect.y_em * font_px - *scroll_y;
+        let height = rect.height_em.max(1.0) * font_px;
+        if top < margin {
+            *scroll_y = (*scroll_y - (margin - top)).max(0.0);
+        } else if top + height > view_height - margin {
+            *scroll_y += top + height - (view_height - margin);
+        }
+        let max_scroll = (layout.height_em() * font_px - view_height).max(0.0);
+        *scroll_y = scroll_y.clamp(0.0, max_scroll);
+    }
+
+    pub fn auto_scroll_delta(y: f32, view_y: f32, view_height: f32) -> f32 {
+        let dist = if y < view_y {
+            y - view_y
+        } else if y > view_y + view_height {
+            y - view_y - view_height
+        } else {
+            0.0
+        };
+        (dist * 0.3).clamp(-80.0, 80.0)
     }
 
     pub fn replace_range<S: TextStore + ?Sized>(
@@ -799,7 +818,6 @@ impl EditState {
         true
     }
 
-    /// Rebases caret, anchor, and composing range after a remote/CRDT edit.
     pub fn on_external_splice(&mut self, range: Range<usize>, new_len: usize) {
         let rebase = |pos: usize| -> usize {
             if pos <= range.start {
@@ -816,12 +834,31 @@ impl EditState {
             .map(rebase)
             .filter(|&a| a != self.caret.byte_index);
         self.composing = self.composing.clone().and_then(|c| {
-            let s = rebase(c.start);
-            let e = rebase(c.end);
+            let (s, e) = (rebase(c.start), rebase(c.end));
             (s < e).then_some(s..e)
         });
         self.goal = None;
         self.bump_ime_rev();
+    }
+
+    /// Reconciles `store` against a remote/external full string, splicing only
+    /// the minimal diff and rebasing caret/anchor/composition.
+    pub fn reconcile_str<S: TextStore + ?Sized>(&mut self, store: &mut S, next: &str) -> bool {
+        let diff = {
+            let current = store.slice(0..store.len_bytes());
+            if current.as_ref() == next {
+                None
+            } else {
+                Some(minimal_diff(current.as_ref(), next))
+            }
+        };
+        let Some((old_range, new_range)) = diff else {
+            return false;
+        };
+        let inserted = &next[new_range];
+        self.on_external_splice(old_range.clone(), inserted.len());
+        store.splice(old_range, inserted);
+        true
     }
 
     // --- IME bridge ---
@@ -855,8 +892,7 @@ impl EditState {
             self.composing = Some(start..start + text.len());
             match cursor {
                 Some((a, b)) => {
-                    let ca = start + a.min(text.len());
-                    let cb = start + b.min(text.len());
+                    let (ca, cb) = (start + a.min(text.len()), start + b.min(text.len()));
                     self.anchor = (ca != cb).then_some(ca);
                     self.caret.byte_index = cb;
                 }
@@ -883,10 +919,7 @@ impl EditState {
 
     pub fn read_utf16_state<S: TextStore + ?Sized>(&self, store: &S) -> Utf16State {
         let focus = store.byte_to_utf16(self.caret.byte_index);
-        let anchor = self
-            .anchor
-            .map(|a| store.byte_to_utf16(a))
-            .unwrap_or(focus);
+        let anchor = self.anchor.map(|a| store.byte_to_utf16(a)).unwrap_or(focus);
         let (composing_start, composing_end) = match &self.composing {
             Some(r) => (
                 Some(store.byte_to_utf16(r.start)),
@@ -924,8 +957,6 @@ impl EditState {
         )
     }
 
-    /// Applies a range edit expressed in UTF-16 code units (Android
-    /// `InputConnection` and Chromium `EditContext`). Does not bump `ime_rev`.
     pub fn apply_utf16_edit<S: TextStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -938,11 +969,9 @@ impl EditState {
         if let Some((range_u16, text)) = replace {
             let start = store.utf16_to_byte(range_u16.start);
             let end = store.utf16_to_byte(range_u16.end).max(start);
-            if !text.is_empty() || start != end {
-                if store.slice(start..end).as_ref() != text {
-                    store.splice(start..end, text);
-                    changed = true;
-                }
+            if (!text.is_empty() || start != end) && store.slice(start..end).as_ref() != text {
+                store.splice(start..end, text);
+                changed = true;
             }
             inserted_end = Some(start + text.len());
         }
@@ -953,8 +982,7 @@ impl EditState {
         });
         match sel_u16 {
             Some((a_u16, b_u16)) => {
-                let a = store.utf16_to_byte(a_u16);
-                let b = store.utf16_to_byte(b_u16);
+                let (a, b) = (store.utf16_to_byte(a_u16), store.utf16_to_byte(b_u16));
                 self.anchor = (a != b).then_some(a);
                 self.caret.byte_index = b;
             }
@@ -969,9 +997,6 @@ impl EditState {
         changed
     }
 
-    /// Idempotently synchronizes a Web `<textarea>` mirror into `store` by
-    /// splicing only the minimal changed prefix/suffix slice. Does not bump
-    /// `ime_rev`.
     pub fn sync_web_mirror<S: TextStore + ?Sized>(
         &mut self,
         store: &mut S,
@@ -985,8 +1010,7 @@ impl EditState {
             if current.as_ref() == value {
                 None
             } else {
-                let (old_range, new_range) = minimal_diff(current.as_ref(), value);
-                Some((old_range, new_range))
+                Some(minimal_diff(current.as_ref(), value))
             }
         };
         let mut mutated = false;
@@ -994,8 +1018,10 @@ impl EditState {
             store.splice(old_range, &value[new_range]);
             mutated = true;
         }
-        let a = store.utf16_to_byte(sel_start_u16);
-        let b = store.utf16_to_byte(sel_end_u16);
+        let (a, b) = (
+            store.utf16_to_byte(sel_start_u16),
+            store.utf16_to_byte(sel_end_u16),
+        );
         self.anchor = (a != b).then_some(a);
         self.caret.byte_index = b;
         self.composing = composing_u16.and_then(|r| {
@@ -1008,37 +1034,11 @@ impl EditState {
     }
 }
 
-fn minimal_diff(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
-    let mut prefix = 0;
-    for (a, b) in old.chars().zip(new.chars()) {
-        if a != b {
-            break;
-        }
-        prefix += a.len_utf8();
-    }
-    let mut old_end = old.len();
-    let mut new_end = new.len();
-    while old_end > prefix && new_end > prefix {
-        let Some(a) = old[..old_end].chars().next_back() else {
-            break;
-        };
-        let Some(b) = new[..new_end].chars().next_back() else {
-            break;
-        };
-        if a != b {
-            break;
-        }
-        old_end -= a.len_utf8();
-        new_end -= b.len_utf8();
-    }
-    (prefix..old_end, prefix..new_end)
-}
-
 fn prev_grapheme<S: TextStore + ?Sized>(store: &S, byte: usize) -> usize {
-    let window = store.surrounding_range(byte);
-    let start = window.start.min(byte);
-    let text = store.slice(start..byte);
-    text.grapheme_indices(true)
+    let start = store.surrounding_range(byte).start.min(byte);
+    store
+        .slice(start..byte)
+        .grapheme_indices(true)
         .next_back()
         .map(|(i, _)| start + i)
         .unwrap_or(start)
@@ -1046,10 +1046,10 @@ fn prev_grapheme<S: TextStore + ?Sized>(store: &S, byte: usize) -> usize {
 
 fn next_grapheme<S: TextStore + ?Sized>(store: &S, byte: usize) -> usize {
     let len = store.len_bytes();
-    let window = store.surrounding_range(byte);
-    let end = window.end.clamp(byte, len);
-    let text = store.slice(byte..end);
-    text.grapheme_indices(true)
+    let end = store.surrounding_range(byte).end.clamp(byte, len);
+    store
+        .slice(byte..end)
+        .grapheme_indices(true)
         .next()
         .map(|(_, g)| byte + g.len())
         .unwrap_or(end)
@@ -1092,9 +1092,63 @@ impl UndoStack {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.undo.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.undo.len()
+    }
+
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+    }
+
+    /// Preview the next undo/redo splice without applying it (useful for CRDTs
+    /// that must mirror the edit into Automerge before mutating local state).
+    pub fn peek_edit(&self, redo: bool) -> Option<(Range<usize>, String)> {
+        let entry = if redo {
+            self.redo.last()?
+        } else {
+            self.undo.last()?
+        };
+        if redo {
+            Some((
+                entry.start..entry.start + entry.removed.len(),
+                entry.inserted.clone(),
+            ))
+        } else {
+            Some((
+                entry.start..entry.start + entry.inserted.len(),
+                entry.removed.clone(),
+            ))
+        }
+    }
+
+    pub fn push_raw(
+        &mut self,
+        start: usize,
+        removed: String,
+        inserted: String,
+        before_caret: usize,
+        before_anchor: Option<usize>,
+        after_caret: usize,
+        after_anchor: Option<usize>,
+    ) {
+        self.redo.clear();
+        self.undo.push(UndoEntry {
+            start,
+            removed,
+            inserted,
+            before_caret,
+            before_anchor,
+            after_caret,
+            after_anchor,
+        });
+        if self.undo.len() > self.limit {
+            self.undo.remove(0);
+        }
     }
 
     pub fn record_replace<S: TextStore + ?Sized>(
@@ -1111,12 +1165,10 @@ impl UndoStack {
         if removed == insert {
             return start..end;
         }
-        let before_caret = state.caret.byte_index;
-        let before_anchor = state.anchor;
+        let (before_caret, before_anchor) = (state.caret.byte_index, state.anchor);
         let out = state.replace_range(store, start..end, insert);
         self.redo.clear();
 
-        // Coalesce contiguous single-grapheme non-whitespace typing into one word step.
         let can_coalesce_insert = removed.is_empty()
             && !insert.is_empty()
             && insert.graphemes(true).count() == 1
@@ -1134,18 +1186,15 @@ impl UndoStack {
             return out;
         }
 
-        self.undo.push(UndoEntry {
+        self.push_raw(
             start,
             removed,
-            inserted: insert.to_string(),
+            insert.to_string(),
             before_caret,
             before_anchor,
-            after_caret: state.caret.byte_index,
-            after_anchor: state.anchor,
-        });
-        if self.undo.len() > self.limit {
-            self.undo.remove(0);
-        }
+            state.caret.byte_index,
+            state.anchor,
+        );
         out
     }
 
@@ -1187,8 +1236,79 @@ impl UndoStack {
 }
 
 // ---------------------------------------------------------------------------
-// Field (concrete String input box, no focus or gesture ownership)
+// Field (complete TextService-backed headless text box, no focus/rendering)
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldView {
+    pub rect: Rect,
+    pub size: f32,
+    pub secret: bool,
+}
+
+impl FieldView {
+    pub fn inner(self) -> Rect {
+        let horizontal = self.size * 0.75;
+        let vertical = horizontal.min(((self.rect.height - 2.0 * self.size) / 2.0).max(0.0));
+        Rect::new(
+            self.rect.x + horizontal,
+            self.rect.y + vertical,
+            (self.rect.width - horizontal * 2.0).max(1.0),
+            (self.rect.height - vertical * 2.0).max(1.0),
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Preedit {
+    text: String,
+    cursor: Option<Range<usize>>,
+    replace: Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SelectionUnit {
+    Word,
+    Paragraph,
+}
+
+struct SelectedWord(Range<usize>);
+
+impl WordBoundaries for SelectedWord {
+    fn prev_word(&self, _: usize) -> Option<usize> {
+        Some(self.0.start)
+    }
+    fn next_word(&self, _: usize) -> Option<usize> {
+        Some(self.0.end)
+    }
+}
+
+struct FieldWords<'a> {
+    text: &'a String,
+    secret_len: Option<usize>,
+}
+
+impl WordBoundaries for FieldWords<'_> {
+    fn prev_word(&self, byte: usize) -> Option<usize> {
+        if self.secret_len.is_some() {
+            return Some(0);
+        }
+        StoreWords(self.text).prev_word(byte)
+    }
+    fn next_word(&self, byte: usize) -> Option<usize> {
+        if let Some(len) = self.secret_len {
+            return Some(len);
+        }
+        StoreWords(self.text).next_word(byte)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedLayout {
+    style: Style,
+    secret: bool,
+    block: ShapedHandle,
+}
 
 #[derive(Clone, Debug)]
 pub struct Field {
@@ -1196,181 +1316,936 @@ pub struct Field {
     pub state: EditState,
     pub undo: UndoStack,
     pub scroll: Vec2,
-    pub multiline: bool,
+    pub single_line: bool,
+    pub center_one_line: bool,
+    pub max_bytes: usize,
+    pub follow_caret: bool,
+    pub view: Option<FieldView>,
+    layout: Option<CachedLayout>,
+    preedit: Option<Preedit>,
+    mouse_selection: Option<(Range<usize>, SelectionUnit)>,
+    after_edit: bool,
 }
 
 impl Field {
-    pub fn single(value: impl Into<String>) -> Self {
-        let mut text = value.into();
-        text.retain(|c| c != '\n' && c != '\r');
+    pub fn multi(value: impl Into<String>) -> Self {
+        let text = normalize_text(&value.into(), false);
         let len = text.len();
         let mut state = EditState::new();
         state.caret.byte_index = len;
         Self {
             text,
             state,
-            undo: UndoStack::default(),
+            undo: UndoStack::new(64),
             scroll: Vec2::default(),
-            multiline: false,
+            single_line: false,
+            center_one_line: false,
+            max_bytes: 256 * 1024,
+            follow_caret: true,
+            view: None,
+            layout: None,
+            preedit: None,
+            mouse_selection: None,
+            after_edit: true,
         }
     }
 
-    pub fn multi(value: impl Into<String>) -> Self {
-        let text = value.into();
-        let len = text.len();
-        let mut state = EditState::new();
-        state.caret.byte_index = len;
+    pub fn single(value: impl Into<String>) -> Self {
+        let raw = value.into();
         Self {
-            text,
-            state,
-            undo: UndoStack::default(),
-            scroll: Vec2::default(),
-            multiline: true,
+            single_line: true,
+            ..Self::multi(normalize_text(&raw, true))
         }
+    }
+
+    pub fn composer(value: impl Into<String>) -> Self {
+        Self {
+            center_one_line: true,
+            ..Self::multi(value)
+        }
+    }
+
+    pub fn at_top(mut self) -> Self {
+        self.state.caret = Caret { byte_index: 0, line_index: 0 };
+        self.state.anchor = None;
+        self.after_edit = false;
+        self.follow_caret = false;
+        self
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
-        self.state.caret = Caret {
-            byte_index: 0,
-            line_index: 0,
-        };
-        self.state.anchor = None;
-        self.state.goal = None;
-        self.state.composing = None;
-        self.state.bump_ime_rev();
-        self.undo.clear();
-        self.scroll = Vec2::default();
+        self.set_text("");
     }
 
     pub fn set_text(&mut self, value: impl Into<String>) {
-        let mut text = value.into();
-        if !self.multiline {
-            text.retain(|c| c != '\n' && c != '\r');
-        }
-        let len = text.len();
-        self.text = text;
-        self.state.caret = Caret {
-            byte_index: len,
-            line_index: 0,
-        };
+        self.text = normalize_text(&value.into(), self.single_line);
+        let end = self.text.len();
+        self.state.caret = Caret { byte_index: end, line_index: 0 };
         self.state.anchor = None;
         self.state.goal = None;
         self.state.composing = None;
         self.state.bump_ime_rev();
+        self.preedit = None;
+        self.mouse_selection = None;
         self.undo.clear();
+        self.layout = None;
         self.scroll = Vec2::default();
+        self.after_edit = true;
+        self.follow_caret = true;
+    }
+
+    pub fn range(&self) -> Range<usize> {
+        self.state
+            .selection()
+            .unwrap_or(self.state.caret.byte_index..self.state.caret.byte_index)
     }
 
     pub fn selected_text(&self) -> &str {
-        match self.state.selection() {
-            Some(r) => {
-                let s = floor_char_boundary(&self.text, r.start);
-                let e = floor_char_boundary(&self.text, r.end).max(s);
-                &self.text[s..e]
-            }
-            None => "",
+        let r = self.range();
+        let s = floor_char_boundary(&self.text, r.start);
+        let e = floor_char_boundary(&self.text, r.end).max(s);
+        &self.text[s..e]
+    }
+
+    pub fn caret_byte(&self) -> usize {
+        self.state.caret.byte_index
+    }
+
+    pub fn anchor_byte(&self) -> usize {
+        self.state.anchor.unwrap_or(self.state.caret.byte_index)
+    }
+
+    pub fn composing(&self) -> bool {
+        self.preedit.is_some() || self.state.composing.is_some()
+    }
+
+    pub fn has_preedit(&self) -> bool {
+        self.preedit.is_some()
+    }
+
+    pub fn preedit_hides_caret(&self) -> bool {
+        self.preedit.as_ref().is_some_and(|p| p.cursor.is_none())
+    }
+
+    pub fn set_view(&mut self, view: FieldView) {
+        if self.view.is_none_or(|old| {
+            old.rect.width != view.rect.width
+                || old.rect.height != view.rect.height
+                || old.size != view.size
+                || old.secret != view.secret
+        }) {
+            self.follow_caret = true;
         }
+        self.view = Some(view);
+    }
+
+    pub fn select_all(&mut self) {
+        self.mouse_selection = None;
+        self.state.select_all(&self.text, None);
+        self.after_edit = true;
+        self.follow_caret = true;
+    }
+
+    pub fn select_word_at_caret(&mut self) {
+        let byte = self.state.caret.byte_index;
+        let range = self
+            .text
+            .unicode_word_indices()
+            .find(|(at, word)| *at <= byte && byte < at + word.len())
+            .or_else(|| {
+                self.text
+                    .grapheme_indices(true)
+                    .find(|(at, g)| *at <= byte && byte < at + g.len())
+            })
+            .map(|(at, word)| at..at + word.len())
+            .unwrap_or(byte..byte);
+        self.mouse_selection = None;
+        self.state.composing = None;
+        self.state.anchor = (range.start != range.end).then_some(range.start);
+        self.state.caret.byte_index = range.end;
+        self.state.goal = None;
+        self.state.bump_ime_rev();
+        self.after_edit = true;
+        self.follow_caret = true;
+    }
+
+    pub fn preedit(&mut self, text: String, cursor: Option<(usize, usize)>) {
+        self.mouse_selection = None;
+        self.state.composing = None;
+        self.state.bump_ime_rev();
+        if text.is_empty() {
+            self.preedit = None;
+        } else {
+            let replace = self
+                .preedit
+                .as_ref()
+                .map_or_else(|| self.range(), |c| c.replace.clone());
+            let cursor = cursor.map(|(a, b)| {
+                let map = |at| {
+                    normalize_text(&text[..floor_char_boundary(&text, at)], self.single_line).len()
+                };
+                map(a)..map(b)
+            });
+            self.preedit = Some(Preedit {
+                text: normalize_text(&text, self.single_line),
+                cursor,
+                replace,
+            });
+        }
+        self.layout = None;
+        self.state.goal = None;
+        self.follow_caret = true;
+    }
+
+    pub fn replace(&mut self, value: &str) -> bool {
+        let range = self
+            .preedit
+            .as_ref()
+            .map_or_else(|| self.range(), |c| c.replace.clone());
+        self.replace_range(range, value)
+    }
+
+    pub fn replace_range(&mut self, range: Range<usize>, value: &str) -> bool {
+        self.mouse_selection = None;
+        let value = normalize_text(value, self.single_line);
+        if self.text.len().saturating_sub(range.len()) + value.len() > self.max_bytes {
+            return false;
+        }
+        let changed = self.text[range.clone()] != value;
+        if changed {
+            self.undo
+                .record_replace(&mut self.text, &mut self.state, range.clone(), &value);
+        } else {
+            self.state.caret.byte_index = range.start + value.len();
+            self.state.anchor = None;
+            self.state.composing = None;
+            self.state.goal = None;
+            self.state.bump_ime_rev();
+        }
+        let inserted_end = self.state.caret.byte_index;
+        self.state.caret.byte_index = self
+            .text
+            .grapheme_indices(true)
+            .map(|(at, _)| at)
+            .find(|&at| at >= inserted_end)
+            .unwrap_or(self.text.len());
+        self.preedit = None;
+        self.layout = None;
+        self.after_edit = true;
+        self.follow_caret = true;
+        changed
     }
 
     pub fn insert(&mut self, value: &str) {
-        let clean: Cow<'_, str> = if self.multiline {
-            Cow::Borrowed(value)
-        } else {
-            Cow::Owned(value.replace(['\r', '\n'], " "))
-        };
-        let range = self.state.edit_range();
-        self.undo
-            .record_replace(&mut self.text, &mut self.state, range, &clean);
-    }
-
-    pub fn backspace(&mut self, layout: Option<&Layout>, by_word: bool) -> bool {
-        let range = if let Some(sel) = self.state.selection() {
-            sel
-        } else {
-            let pos = self.state.caret.byte_index.min(self.text.len());
-            if pos == 0 {
-                return false;
-            }
-            let start = if by_word {
-                StoreWords(&self.text).prev_word(pos).unwrap_or(0)
-            } else if let Some(l) = layout {
-                l.prev_caret_stop(pos).unwrap_or(0)
-            } else {
-                prev_grapheme(&self.text, pos)
-            };
-            start..pos
-        };
-        self.undo
-            .record_replace(&mut self.text, &mut self.state, range, "");
-        true
-    }
-
-    pub fn delete(&mut self, layout: Option<&Layout>, by_word: bool) -> bool {
-        let len = self.text.len();
-        let range = if let Some(sel) = self.state.selection() {
-            sel
-        } else {
-            let pos = self.state.caret.byte_index.min(len);
-            if pos >= len {
-                return false;
-            }
-            let end = if by_word {
-                StoreWords(&self.text).next_word(pos).unwrap_or(len)
-            } else if let Some(l) = layout {
-                l.next_caret_stop(pos).unwrap_or(len)
-            } else {
-                next_grapheme(&self.text, pos)
-            };
-            pos..end
-        };
-        self.undo
-            .record_replace(&mut self.text, &mut self.state, range, "");
-        true
+        let _ = self.replace(value);
     }
 
     pub fn cut(&mut self) -> Option<String> {
         let range = self.state.selection()?;
-        let out = self.text.slice(range.clone()).into_owned();
-        self.undo
-            .record_replace(&mut self.text, &mut self.state, range, "");
-        Some(out)
+        let copied = self.text[range.clone()].to_owned();
+        self.replace_range(range, "");
+        Some(copied)
     }
 
     pub fn undo(&mut self) -> bool {
-        self.undo.undo(&mut self.text, &mut self.state)
+        if !self.undo.undo(&mut self.text, &mut self.state) {
+            return false;
+        }
+        self.preedit = None;
+        self.layout = None;
+        self.after_edit = false;
+        self.follow_caret = true;
+        true
     }
 
     pub fn redo(&mut self) -> bool {
-        self.undo.redo(&mut self.text, &mut self.state)
+        if !self.undo.redo(&mut self.text, &mut self.state) {
+            return false;
+        }
+        self.preedit = None;
+        self.layout = None;
+        self.after_edit = false;
+        self.follow_caret = true;
+        true
     }
 
-    pub fn scroll_caret_into_view(&mut self, layout: &Layout, font_px: f32, viewport: Vec2) {
-        let caret = layout.clamp_caret(self.state.caret);
-        let rect = layout.caret_rect(caret);
-        let cx = rect.x_em * font_px;
-        let cy = rect.y_em * font_px;
-        let ch = rect.height_em * font_px;
-
-        if self.multiline {
-            let max_y = (layout.height_em() * font_px - viewport.y).max(0.0);
-            if cy < self.scroll.y {
-                self.scroll.y = cy;
-            } else if cy + ch > self.scroll.y + viewport.y {
-                self.scroll.y = cy + ch - viewport.y;
-            }
-            self.scroll.y = self.scroll.y.clamp(0.0, max_y);
-            self.scroll.x = 0.0;
-        } else {
-            let max_x = (layout.width_em() * font_px - viewport.x + 8.0).max(0.0);
-            if cx < self.scroll.x {
-                self.scroll.x = (cx - 12.0).max(0.0);
-            } else if cx > self.scroll.x + viewport.x - 4.0 {
-                self.scroll.x = cx - viewport.x + 12.0;
-            }
-            self.scroll.x = self.scroll.x.clamp(0.0, max_x);
-            self.scroll.y = 0.0;
+    pub fn display(&self) -> (Cow<'_, str>, usize) {
+        match &self.preedit {
+            Some(c) => (
+                Cow::Owned(format!(
+                    "{}{}{}",
+                    &self.text[..c.replace.start],
+                    c.text,
+                    &self.text[c.replace.end..]
+                )),
+                c.replace.start + c.cursor.as_ref().map_or(c.text.len(), |r| r.end),
+            ),
+            None => (Cow::Borrowed(&self.text), self.state.caret.byte_index),
         }
+    }
+
+    pub fn display_byte(&self, byte: usize, secret: bool) -> usize {
+        if secret {
+            self.text[..floor_char_boundary(&self.text, byte)]
+                .graphemes(true)
+                .count()
+                * "•".len()
+        } else {
+            byte
+        }
+    }
+
+    pub fn source_byte(&self, byte: usize, secret: bool) -> usize {
+        if secret {
+            self.text
+                .grapheme_indices(true)
+                .nth(byte / "•".len())
+                .map_or(self.text.len(), |(at, _)| at)
+        } else {
+            floor_char_boundary(&self.text, byte)
+        }
+    }
+
+    pub fn placed(&self, layout: &Layout, secret: bool) -> Caret {
+        if self.preedit.is_some() {
+            let (display, byte) = self.display();
+            let byte = if secret {
+                display[..byte].graphemes(true).count() * "•".len()
+            } else {
+                byte
+            };
+            layout.caret_after_edit(byte)
+        } else {
+            let caret = Caret {
+                byte_index: self.display_byte(self.state.caret.byte_index, secret),
+                ..self.state.caret
+            };
+            if self.after_edit {
+                layout.caret_after_edit(caret.byte_index)
+            } else {
+                layout.clamp_caret(caret)
+            }
+        }
+    }
+
+    pub fn block(
+        &mut self,
+        text: &mut TextService,
+        chain: FontChainHandle,
+        width: f32,
+        size: f32,
+        secret: bool,
+    ) -> Option<ShapedHandle> {
+        let style = Style {
+            chain,
+            wrap_em: (!self.single_line).then_some((width / size).max(1.0)),
+            align: Align::Left,
+            line_spacing: 1.2,
+        };
+        if let Some(cached) = &self.layout
+            && cached.style == style
+            && cached.secret == secret
+            && text.measure(cached.block).line_count() > 0
+        {
+            return Some(cached.block);
+        }
+        let (display, _) = self.display();
+        let display = if secret {
+            Cow::Owned("•".repeat(display.graphemes(true).count()))
+        } else {
+            display
+        };
+        let block = text.shape_transient(&display, &style)?;
+        drop(display);
+        self.layout = Some(CachedLayout { style, secret, block });
+        if self.preedit.is_none() {
+            self.state.caret.line_index = self.placed(text.measure(block), secret).line_index;
+            self.after_edit = false;
+        }
+        self.follow_caret = true;
+        Some(block)
+    }
+
+    pub fn cached_block(&self) -> Option<ShapedHandle> {
+        self.layout.map(|c| c.block)
+    }
+
+    pub fn prepare_view(
+        &mut self,
+        text: &mut TextService,
+        chain: FontChainHandle,
+        follow: bool,
+    ) -> Option<ShapedHandle> {
+        let view = self.view?;
+        let block = self.block(text, chain, view.inner().width, view.size, view.secret)?;
+        let layout = text.measure(block);
+        self.clamp_scroll(layout, view);
+        if follow && self.follow_caret {
+            let caret = layout.caret_rect(self.placed(layout, view.secret));
+            self.scroll.x = reveal(
+                self.scroll.x,
+                caret.x_em,
+                1.5 / view.size,
+                view.inner().width / view.size,
+            );
+            self.scroll.y = reveal(
+                self.scroll.y,
+                caret.y_em,
+                caret.height_em,
+                view.inner().height / view.size,
+            );
+            self.clamp_scroll(layout, view);
+            self.follow_caret = false;
+        }
+        Some(block)
+    }
+
+    pub fn scroll_extent(layout: &Layout, view: FieldView) -> Vec2 {
+        Vec2::new(
+            (layout.width_em() + 1.5 / view.size - view.inner().width / view.size).max(0.0)
+                * view.size,
+            (layout.height_em() - view.inner().height / view.size).max(0.0) * view.size,
+        )
+    }
+
+    fn clamp_scroll(&mut self, layout: &Layout, view: FieldView) {
+        self.scroll.x = self.scroll.x.clamp(
+            0.0,
+            (layout.width_em() + 1.5 / view.size - view.inner().width / view.size).max(0.0),
+        );
+        self.scroll.y = self
+            .scroll
+            .y
+            .clamp(0.0, (layout.height_em() - view.inner().height / view.size).max(0.0));
+    }
+
+    pub fn origin(&self, layout: &Layout, view: FieldView) -> Vec2 {
+        let inner = view.inner();
+        let center = if self.single_line || (self.center_one_line && layout.line_count() == 1) {
+            ((inner.height - layout.height_em() * view.size) * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+        Vec2::new(
+            inner.x - self.scroll.x * view.size,
+            inner.y + center - self.scroll.y * view.size,
+        )
+    }
+
+    pub fn selection_display_range(&self, secret: bool) -> Range<usize> {
+        let sel = match &self.preedit {
+            Some(c) => c.replace.start..c.replace.start,
+            None => self.range(),
+        };
+        self.display_byte(sel.start, secret)..self.display_byte(sel.end, secret)
+    }
+
+    pub fn composition_display_range(&self, secret: bool) -> Option<Range<usize>> {
+        if let Some(c) = &self.preedit {
+            let (display, _) = self.display();
+            let map = |b: usize| {
+                if secret {
+                    display[..b].graphemes(true).count() * "•".len()
+                } else {
+                    b
+                }
+            };
+            Some(map(c.replace.start)..map(c.replace.start + c.text.len()))
+        } else {
+            self.state
+                .composing
+                .as_ref()
+                .map(|r| self.display_byte(r.start, secret)..self.display_byte(r.end, secret))
+        }
+    }
+
+    fn place_display(&mut self, caret: Caret, secret: bool, extend: bool) {
+        let caret = Caret {
+            byte_index: self.source_byte(caret.byte_index, secret),
+            ..caret
+        };
+        self.state.place(caret, extend);
+        self.after_edit = false;
+        self.follow_caret = true;
+    }
+
+    pub fn key(
+        &mut self,
+        text: &mut TextService,
+        chain: FontChainHandle,
+        key: &str,
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        if self.composing() {
+            return false;
+        }
+        self.mouse_selection = None;
+        self.state.composing = None;
+        match key {
+            "a" | "A" if ctrl => {
+                self.select_all();
+                return false;
+            }
+            "z" | "Z" if ctrl => return if shift { self.redo() } else { self.undo() },
+            "y" | "Y" if ctrl => return self.redo(),
+            "Space" if !ctrl => return self.replace(" "),
+            "Enter" => return self.replace("\n"),
+            "Tab" => return self.replace("    "),
+            _ => {}
+        }
+
+        let selection = self.range();
+        let deleting = matches!(key, "Backspace" | "Delete");
+        if deleting && !selection.is_empty() {
+            return self.replace("");
+        }
+        if deleting && !ctrl {
+            let byte = self.state.caret.byte_index;
+            let range = if key == "Backspace" {
+                self.text[..byte]
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(byte, |(at, _)| at)..byte
+            } else {
+                byte..self.text[byte..]
+                    .graphemes(true)
+                    .next()
+                    .map_or(byte, |g| byte + g.len())
+            };
+            return self.replace_range(range, "");
+        }
+
+        let Some(view) = self.view else {
+            return self.key_without_view(key, ctrl, shift);
+        };
+        let Some(block) = self.prepare_view(text, chain, false) else {
+            return self.key_without_view(key, ctrl, shift);
+        };
+        let layout = text.measure(block);
+        let caret = self.placed(layout, view.secret);
+        let page = (view.inner().height / view.size / layout.caret_rect(caret).height_em.max(0.01))
+            .floor()
+            .max(1.0) as usize;
+        let motion = match key {
+            "ArrowLeft" | "Backspace" => {
+                if ctrl { Motion::WordLeft } else { Motion::Left }
+            }
+            "ArrowRight" | "Delete" => {
+                if ctrl { Motion::WordRight } else { Motion::Right }
+            }
+            "ArrowUp" => Motion::Up,
+            "ArrowDown" => Motion::Down,
+            "Home" => if ctrl { Motion::DocStart } else { Motion::Home },
+            "End" => if ctrl { Motion::DocEnd } else { Motion::End },
+            "PageUp" => Motion::PageUp(page),
+            "PageDown" => Motion::PageDown(page),
+            _ => return false,
+        };
+
+        if !deleting && !shift && !selection.is_empty() && matches!(key, "ArrowLeft" | "ArrowRight")
+        {
+            let byte = if key == "ArrowLeft" { selection.start } else { selection.end };
+            let c = layout.caret_at(self.display_byte(byte, view.secret));
+            self.state.goal = None;
+            self.place_display(c, view.secret, false);
+            return false;
+        }
+
+        let words = FieldWords {
+            text: &self.text,
+            secret_len: view.secret.then_some(layout.len_bytes()),
+        };
+        let next = layout.caret_move(caret, motion, &mut self.state.goal, &words);
+        if deleting {
+            let byte = self.source_byte(next.byte_index, view.secret);
+            self.replace_range(
+                byte.min(self.state.caret.byte_index)..byte.max(self.state.caret.byte_index),
+                "",
+            )
+        } else {
+            let goal = self.state.goal;
+            self.place_display(next, view.secret, shift);
+            self.state.goal = goal;
+            false
+        }
+    }
+
+    fn key_without_view(&mut self, key: &str, ctrl: bool, shift: bool) -> bool {
+        let byte = self.state.caret.byte_index;
+        let words = StoreWords(&self.text);
+        let target = match key {
+            "ArrowLeft" | "Backspace" => {
+                if ctrl {
+                    words.prev_word(byte).unwrap_or(0)
+                } else {
+                    prev_grapheme(&self.text, byte)
+                }
+            }
+            "ArrowRight" | "Delete" => {
+                if ctrl {
+                    words.next_word(byte).unwrap_or(self.text.len())
+                } else {
+                    next_grapheme(&self.text, byte)
+                }
+            }
+            "Home" => 0,
+            "End" => self.text.len(),
+            _ => return false,
+        };
+        if matches!(key, "Backspace" | "Delete") {
+            self.replace_range(target.min(byte)..target.max(byte), "")
+        } else {
+            self.state.place(Caret { byte_index: target, line_index: 0 }, shift);
+            self.after_edit = true;
+            self.follow_caret = true;
+            false
+        }
+    }
+
+    pub fn hit(&mut self, text: &mut TextService, chain: FontChainHandle, point: Vec2, extend: bool) {
+        self.mouse_selection = None;
+        self.state.composing = None;
+        if self.preedit.is_some() {
+            self.preedit(String::new(), None);
+        }
+        let Some(view) = self.view else {
+            return;
+        };
+        let Some(block) = self.prepare_view(text, chain, false) else {
+            return;
+        };
+        let layout = text.measure(block);
+        let origin = self.origin(layout, view);
+        if let Some(caret) = layout.hit_test(Vec2::new(
+            (point.x - origin.x) / view.size,
+            (point.y - origin.y) / view.size,
+        )) {
+            self.place_display(caret, view.secret, extend);
+        }
+    }
+
+    fn unit_range(&self, layout: &Layout, secret: bool, unit: SelectionUnit) -> Range<usize> {
+        let byte = self.display_byte(self.state.caret.byte_index, secret);
+        let range = match unit {
+            SelectionUnit::Paragraph => layout.select_paragraph_at(byte),
+            SelectionUnit::Word => {
+                let word = if secret {
+                    0..layout.len_bytes()
+                } else {
+                    self.text
+                        .split_word_bound_indices()
+                        .find(|(at, w)| *at <= byte && byte < at + w.len())
+                        .or_else(|| self.text.split_word_bound_indices().next_back())
+                        .map_or(byte..byte, |(at, w)| at..at + w.len())
+                };
+                layout.select_word_at(byte, &SelectedWord(word))
+            }
+        };
+        self.source_byte(range.start, secret)..self.source_byte(range.end, secret)
+    }
+
+    pub fn mouse_down(
+        &mut self,
+        text: &mut TextService,
+        chain: FontChainHandle,
+        point: Vec2,
+        clicks: u8,
+        shift: bool,
+    ) {
+        self.hit(text, chain, point, shift);
+        let unit = match clicks {
+            2 => SelectionUnit::Word,
+            3.. => SelectionUnit::Paragraph,
+            _ => return,
+        };
+        let Some(view) = self.view else {
+            return;
+        };
+        let Some(cached) = &self.layout else {
+            return;
+        };
+        let layout = text.measure(cached.block);
+        let range = self.unit_range(layout, view.secret, unit);
+        self.state.anchor = (range.start != range.end).then_some(range.start);
+        self.place_display(
+            layout.caret_at(self.display_byte(range.end, view.secret)),
+            view.secret,
+            true,
+        );
+        self.mouse_selection = Some((range, unit));
+    }
+
+    pub fn mouse_drag(&mut self, text: &mut TextService, chain: FontChainHandle, point: Vec2) {
+        let selection = self.mouse_selection.clone();
+        self.hit(text, chain, point, true);
+        let Some((origin, unit)) = selection else {
+            return;
+        };
+        let Some(view) = self.view else {
+            return;
+        };
+        let Some(cached) = &self.layout else {
+            return;
+        };
+        let layout = text.measure(cached.block);
+        let range = self.unit_range(layout, view.secret, unit);
+        let end = if range.start < origin.start {
+            self.state.anchor = Some(origin.end);
+            range.start
+        } else {
+            self.state.anchor = Some(origin.start);
+            range.end.max(origin.end)
+        };
+        self.place_display(
+            layout.caret_at(self.display_byte(end, view.secret)),
+            view.secret,
+            true,
+        );
+        self.mouse_selection = Some((origin, unit));
+    }
+
+    pub fn wheel(
+        &mut self,
+        text: &mut TextService,
+        chain: FontChainHandle,
+        amount: f32,
+        horizontal: bool,
+    ) -> bool {
+        let Some(view) = self.view else {
+            return false;
+        };
+        let Some(block) = self.prepare_view(text, chain, false) else {
+            return false;
+        };
+        let before = self.scroll;
+        if horizontal || self.single_line {
+            self.scroll.x += amount / view.size;
+        } else {
+            self.scroll.y += amount / view.size;
+        }
+        self.clamp_scroll(text.measure(block), view);
+        self.follow_caret = false;
+        self.scroll != before
+    }
+
+    pub fn ime_rect(&self, text: &TextService) -> Option<Rect> {
+        let view = self.view?;
+        let layout = text.measure(self.layout.as_ref()?.block);
+        let caret = layout.caret_rect(self.placed(layout, view.secret));
+        let origin = self.origin(layout, view);
+        let inner = view.inner();
+        Some(Rect::new(
+            (origin.x + caret.x_em * view.size).clamp(inner.x, inner.x + inner.width),
+            (origin.y + caret.y_em * view.size).clamp(inner.y, inner.y + inner.height),
+            1.5,
+            (caret.height_em * view.size).min(inner.height),
+        ))
+    }
+
+    pub fn selection_handles(&self, text: &TextService) -> [Option<HandleVisual>; 2] {
+        let Some(range) = self.state.selection() else {
+            return [None, None];
+        };
+        if self.composing() {
+            return [None, None];
+        }
+        let Some(view) = self.view else {
+            return [None, None];
+        };
+        let Some(cached) = &self.layout else {
+            return [None, None];
+        };
+        let layout = text.measure(cached.block);
+        let origin = self.origin(layout, view);
+        let caret_px = |byte: usize| {
+            let c = layout.caret_rect(layout.caret_after_edit(self.display_byte(byte, view.secret)));
+            Rect::new(
+                origin.x + c.x_em * view.size,
+                origin.y + c.y_em * view.size,
+                1.5,
+                c.height_em * view.size,
+            )
+        };
+        let radius = (view.size * 0.45).clamp(6.0, 11.0);
+        handles(
+            caret_px(range.start),
+            caret_px(range.end),
+            view.inner(),
+            radius,
+            1.5,
+        )
+    }
+
+    pub fn grab_selection_handle(&mut self, text: &TextService, point: Vec2) -> Option<Vec2> {
+        let range = self.state.selection()?;
+        let view = self.view?;
+        let vis = self.selection_handles(text);
+        let (handle, offset) = grab_handle(point, &vis, view.size * 2.0)?;
+        self.mouse_selection = None;
+        self.state.composing = None;
+        self.state.anchor = Some(if handle == Handle::Start { range.end } else { range.start });
+        self.state.caret.byte_index = if handle == Handle::Start { range.start } else { range.end };
+        self.state.goal = None;
+        self.state.bump_ime_rev();
+        self.after_edit = true;
+        self.follow_caret = false;
+        Some(offset)
+    }
+
+    pub fn utf16_state(&self) -> Utf16State {
+        self.state.read_utf16_state(&self.text)
+    }
+
+    pub fn read_utf16(&self, range: Range<usize>) -> Option<(Range<usize>, String)> {
+        if range.start > range.end || range.end > self.text.utf16_len() {
+            return None;
+        }
+        Some(self.state.read_utf16(&self.text, range))
+    }
+
+    /// Strict Android `InputConnection` UTF-16 edit: rejects mid-surrogate
+    /// offsets (`None`), normalizes line endings, and records undo on changes.
+    pub fn apply_utf16_strict(
+        &mut self,
+        replace: Option<(Range<usize>, &str)>,
+        selection: (usize, usize),
+        composition: Option<Range<usize>>,
+    ) -> Option<bool> {
+        let strict = |s: &String, idx: usize| -> Option<usize> {
+            if idx > s.utf16_len() {
+                return None;
+            }
+            let b = s.utf16_to_byte(idx);
+            (s.byte_to_utf16(b) == idx).then_some(b)
+        };
+        let mut candidate = self.text.clone();
+        if let Some((r, text)) = replace {
+            if r.start > r.end {
+                return None;
+            }
+            let start = strict(&candidate, r.start)?;
+            let end = strict(&candidate, r.end)?;
+            candidate.replace_range(start..end, text);
+        }
+        if candidate.len() > self.max_bytes {
+            return None;
+        }
+        let anchor_raw = strict(&candidate, selection.0)?;
+        let focus_raw = strict(&candidate, selection.1)?;
+        let comp_raw = match composition {
+            Some(r) => {
+                if r.start > r.end {
+                    return None;
+                }
+                Some(strict(&candidate, r.start)?..strict(&candidate, r.end)?)
+            }
+            None => None,
+        };
+        let map = |offset| normalize_text(&candidate[..offset], self.single_line).len();
+        let anchor = map(anchor_raw);
+        let focus = map(focus_raw);
+        let comp = comp_raw.and_then(|r| {
+            let (s, e) = (map(r.start), map(r.end));
+            (s < e).then_some(s..e)
+        });
+        let value = normalize_text(&candidate, self.single_line);
+        let changed = self.text != value;
+        if !changed
+            && self.anchor_byte() == anchor
+            && self.caret_byte() == focus
+            && self.state.composing == comp
+        {
+            return Some(false);
+        }
+        if changed {
+            let (old_r, new_r) = minimal_diff(&self.text, &value);
+            let removed = self.text[old_r.clone()].to_owned();
+            let inserted = value[new_r].to_owned();
+            let (bc, ba) = (self.state.caret.byte_index, self.state.anchor);
+            self.text = value;
+            self.undo.push_raw(
+                old_r.start,
+                removed,
+                inserted,
+                bc,
+                ba,
+                focus,
+                (anchor != focus).then_some(anchor),
+            );
+            self.layout = None;
+        }
+        self.state.caret = Caret { byte_index: focus, line_index: 0 };
+        self.state.anchor = (anchor != focus).then_some(anchor);
+        self.state.composing = comp;
+        self.state.goal = None;
+        self.preedit = None;
+        self.mouse_selection = None;
+        self.after_edit = true;
+        self.follow_caret = true;
+        Some(changed)
+    }
+
+    pub fn sync_web_mirror(
+        &mut self,
+        text: &str,
+        anchor_u16: usize,
+        focus_u16: usize,
+        comp: Option<Range<usize>>,
+    ) -> bool {
+        let clean = normalize_text(text, self.single_line);
+        if clean.len() > self.max_bytes {
+            return false;
+        }
+        let (bc, ba) = (self.state.caret.byte_index, self.state.anchor);
+        let before = self.text.clone();
+        let changed = self.state.sync_web_mirror(
+            &mut self.text,
+            &clean,
+            anchor_u16,
+            focus_u16,
+            comp.clone(),
+        );
+        if changed && comp.is_none() {
+            let (old_r, new_r) = minimal_diff(&before, &self.text);
+            self.undo.push_raw(
+                old_r.start,
+                before[old_r].to_owned(),
+                self.text[new_r].to_owned(),
+                bc,
+                ba,
+                self.state.caret.byte_index,
+                self.state.anchor,
+            );
+        }
+        self.preedit = None;
+        self.mouse_selection = None;
+        self.layout = None;
+        self.after_edit = true;
+        self.follow_caret = true;
+        changed
+    }
+}
+
+pub fn normalize_text(value: &str, single_line: bool) -> String {
+    let cleaned = if single_line {
+        value.replace(['\r', '\n'], "")
+    } else {
+        value.replace("\r\n", "\n").replace('\r', "\n")
+    };
+    cleaned
+        .chars()
+        .filter(|c| !c.is_control() || (!single_line && *c == '\n') || *c == '\t')
+        .collect()
+}
+
+fn reveal(offset: f32, at: f32, extent: f32, visible: f32) -> f32 {
+    if at < offset || extent >= visible {
+        at
+    } else if at + extent > offset + visible {
+        at + extent - visible
+    } else {
+        offset
     }
 }
 
@@ -1386,19 +2261,12 @@ mod tests {
             let start = byte;
             let mut carets = Vec::new();
             let mut x = 0.0;
-            for (rel, g) in line.grapheme_indices(true) {
-                carets.push(CaretStop {
-                    byte_index: start + rel,
-                    x_em: x,
-                });
+            for (rel, _) in line.grapheme_indices(true) {
+                carets.push(CaretStop { byte_index: start + rel, x_em: x });
                 x += 1.0;
-                let _ = g;
             }
             let end = start + line.len();
-            carets.push(CaretStop {
-                byte_index: end,
-                x_em: x,
-            });
+            carets.push(CaretStop { byte_index: end, x_em: x });
             specs.push(LayoutLineSpec {
                 byte_range: start..end,
                 metrics: LineMetrics {
@@ -1421,7 +2289,6 @@ mod tests {
         assert_eq!(s.byte_to_utf16(1), 1);
         assert_eq!(s.byte_to_utf16(5), 3);
         assert_eq!(s.utf16_to_byte(1), 1);
-        // Middle of surrogate pair snaps safely to next UTF-8 char boundary.
         assert_eq!(s.utf16_to_byte(2), 5);
         assert_eq!(s.utf16_to_byte(3), 5);
         assert_eq!(s.utf16_to_byte(4), 6);
@@ -1434,7 +2301,6 @@ mod tests {
         let mut state = EditState::new();
         state.select_word(&text, &layout, 2);
         assert_eq!(state.selection(), Some(0..5));
-
         state.move_caret(&text, &layout, Motion::WordRight, false);
         assert_eq!(state.selection(), None);
         assert_eq!(state.caret.byte_index, 5);
@@ -1443,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn ime_utf16_and_web_mirror_do_not_bump_rev() {
+    fn ime_utf16_reconcile_and_web_mirror() {
         let mut text = String::from("hi ");
         let mut state = EditState::new();
         state.caret.byte_index = 3;
@@ -1455,15 +2321,14 @@ mod tests {
         assert_eq!(state.ime_rev(), rev0);
         assert_eq!(state.read_utf16(&text, 3..4), (3..5, "😀".to_string()));
 
-        // Web mirror idempotent sync splices minimal diff and preserves ime_rev.
         assert!(state.sync_web_mirror(&mut text, "hi 😀!", 6, 6, None));
         assert_eq!(text, "hi 😀!");
         assert_eq!(state.ime_rev(), rev0);
         assert!(!state.sync_web_mirror(&mut text, "hi 😀!", 6, 6, None));
 
-        // External CRDT splice rebases caret and bumps ime_rev.
-        state.on_external_splice(0..2, 5);
-        assert_eq!(state.caret.byte_index, 11);
+        assert!(state.reconcile_str(&mut text, "hello 😀!"));
+        assert_eq!(text, "hello 😀!");
+        assert_eq!(state.caret.byte_index, text.len());
         assert_ne!(state.ime_rev(), rev0);
     }
 
@@ -1486,7 +2351,6 @@ mod tests {
     #[test]
     fn gesture_distinguishes_tap_double_triple_hold_scroll_and_handle() {
         let mut g = TextGesture::default();
-        // Single, double, triple tap
         assert_eq!(g.down(Vec2::new(10.0, 10.0), 100, 1.0, true, None), GestureEvent::None);
         assert_eq!(
             g.up(Vec2::new(10.0, 10.0), 140, 1.0),
@@ -1503,14 +2367,12 @@ mod tests {
             GestureEvent::Tap { pos: Vec2::new(12.0, 11.0), clicks: 3 }
         );
 
-        // Long press via tick deadline
         g.down(Vec2::new(20.0, 20.0), 1000, 1.0, true, None);
         assert_eq!(g.next_deadline_ms(), Some(1450));
         assert_eq!(g.tick(1449), GestureEvent::None);
         assert_eq!(g.tick(1450), GestureEvent::LongPress(Vec2::new(20.0, 20.0)));
         assert_eq!(g.up(Vec2::new(20.0, 20.0), 1500, 1.0), GestureEvent::Release { was_scroll: false });
 
-        // Scroll past slop
         g.down(Vec2::new(20.0, 20.0), 2000, 1.0, true, None);
         assert_eq!(
             g.move_to(Vec2::new(20.0, 40.0), 2020, 1.0),
@@ -1518,7 +2380,6 @@ mod tests {
         );
         assert_eq!(g.up(Vec2::new(20.0, 40.0), 2050, 1.0), GestureEvent::Release { was_scroll: true });
 
-        // Handle grab claims drag immediately with finger offset
         let vis = handles(
             Rect::new(10.0, 10.0, 2.0, 20.0),
             Rect::new(60.0, 10.0, 2.0, 20.0),
@@ -1540,7 +2401,7 @@ mod tests {
     }
 
     #[test]
-    fn field_undo_coalesces_word_typing() {
+    fn field_undo_coalesces_word_typing_and_strict_utf16_rejects_half_surrogate() {
         let mut f = Field::single("");
         f.insert("h");
         f.insert("i");
@@ -1557,6 +2418,9 @@ mod tests {
         assert_eq!(f.text, "");
         assert!(f.redo());
         assert_eq!(f.text, "hi");
+
+        let mut emoji = Field::single("😀");
+        assert_eq!(emoji.apply_utf16_strict(Some((1..2, "x")), (1, 1), None), None);
     }
 
     #[test]
