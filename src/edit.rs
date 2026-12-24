@@ -97,14 +97,14 @@ pub struct StoreWords<'a, S: TextStore + ?Sized>(pub &'a S);
 
 fn word_kind(grapheme: &str) -> u8 {
     if grapheme.chars().all(char::is_whitespace) {
-        1
+        0
     } else if grapheme
         .chars()
         .any(|c| c.is_alphanumeric() || c == '_')
     {
-        2
+        1
     } else {
-        3
+        2
     }
 }
 
@@ -1438,6 +1438,8 @@ mod tests {
         state.move_caret(&text, &layout, Motion::WordRight, false);
         assert_eq!(state.selection(), None);
         assert_eq!(state.caret.byte_index, 5);
+        state.move_caret(&text, &layout, Motion::WordRight, true);
+        assert_eq!(state.selection(), Some(5..11));
     }
 
     #[test]
