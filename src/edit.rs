@@ -16,13 +16,13 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// UTF-8 document storage seam.
 ///
-/// Only three methods are required (`len_bytes`, `slice`, `replace`). Stores
+/// Only three methods are required (`len_bytes`, `slice`, `splice`). Stores
 /// with O(log n) line or UTF-16 indexing (such as `ropey::Rope`) can override
 /// `surrounding_range`, `utf16_to_byte`, and `byte_to_utf16`.
 pub trait TextStore {
     fn len_bytes(&self) -> usize;
     fn slice(&self, range: Range<usize>) -> Cow<'_, str>;
-    fn replace(&mut self, range: Range<usize>, insert: &str);
+    fn splice(&mut self, range: Range<usize>, insert: &str);
 
     fn is_empty(&self) -> bool {
         self.len_bytes() == 0
@@ -84,7 +84,7 @@ impl TextStore for String {
         Cow::Borrowed(&self[start..end])
     }
 
-    fn replace(&mut self, range: Range<usize>, insert: &str) {
+    fn splice(&mut self, range: Range<usize>, insert: &str) {
         let start = floor_char_boundary(self, range.start);
         let end = floor_char_boundary(self, range.end).max(start);
         self.replace_range(start..end, insert);
@@ -731,7 +731,7 @@ impl EditState {
         let len = store.len_bytes();
         let start = range.start.min(len);
         let end = range.end.clamp(start, len);
-        store.replace(start..end, insert);
+        store.splice(start..end, insert);
         let new_end = start + insert.len();
         self.caret.byte_index = new_end;
         self.anchor = None;
@@ -846,7 +846,7 @@ impl EditState {
         let len = store.len_bytes();
         let start = range.start.min(len);
         let end = range.end.clamp(start, len);
-        store.replace(start..end, text);
+        store.splice(start..end, text);
         if text.is_empty() {
             self.composing = None;
             self.caret.byte_index = start;
@@ -874,7 +874,7 @@ impl EditState {
         let len = store.len_bytes();
         let start = range.start.min(len);
         let end = range.end.clamp(start, len);
-        store.replace(start..end, text);
+        store.splice(start..end, text);
         self.caret.byte_index = start + text.len();
         self.anchor = None;
         self.composing = None;
@@ -940,7 +940,7 @@ impl EditState {
             let end = store.utf16_to_byte(range_u16.end).max(start);
             if !text.is_empty() || start != end {
                 if store.slice(start..end).as_ref() != text {
-                    store.replace(start..end, text);
+                    store.splice(start..end, text);
                     changed = true;
                 }
             }
@@ -991,7 +991,7 @@ impl EditState {
         };
         let mut mutated = false;
         if let Some((old_range, new_range)) = changed {
-            store.replace(old_range, &value[new_range]);
+            store.splice(old_range, &value[new_range]);
             mutated = true;
         }
         let a = store.utf16_to_byte(sel_start_u16);
@@ -1154,7 +1154,7 @@ impl UndoStack {
             return false;
         };
         let end = (entry.start + entry.inserted.len()).min(store.len_bytes());
-        store.replace(entry.start..end, &entry.removed);
+        store.splice(entry.start..end, &entry.removed);
         state.caret.byte_index = entry.before_caret.min(store.len_bytes());
         state.anchor = entry
             .before_anchor
@@ -1172,7 +1172,7 @@ impl UndoStack {
             return false;
         };
         let end = (entry.start + entry.removed.len()).min(store.len_bytes());
-        store.replace(entry.start..end, &entry.inserted);
+        store.splice(entry.start..end, &entry.inserted);
         state.caret.byte_index = entry.after_caret.min(store.len_bytes());
         state.anchor = entry
             .after_anchor
