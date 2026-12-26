@@ -25,7 +25,7 @@ name = "pathological"
 harness = false
 
 [dependencies]
-wgpu = "30"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 ttf-parser = "0.25"
 rustybuzz = "0.20.1"
 bytemuck = { version = "1", features = ["derive"] }
@@ -40,6 +40,7 @@ png = "0.17"
 log = "0.4"
 
 [dev-dependencies]
+wgpu = "30"
 # Block on async device requests and write optional example preview PNGs.
 pollster = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
